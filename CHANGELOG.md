@@ -13,6 +13,12 @@ right command when the versions differ.
 
 ## [Unreleased]
 
+### Fixed
+- `batch_export` rejects duplicate output names in the same resolved directory
+  before writing files. Include `{index}` in `name_pattern` to give same-named
+  images distinct paths. If a destination refers to a file already written
+  by the batch, the later export is skipped and reported as an error (#161).
+
 ## [0.6.0] - 2026-11-21
 
 ### Fixed
