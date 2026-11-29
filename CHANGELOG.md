@@ -18,6 +18,17 @@ right command when the versions differ.
   before writing files. Include `{index}` in `name_pattern` to give same-named
   images distinct paths. If a destination refers to a file already written
   by the batch, the later export is skipped and reported as an error (#161).
+- Tools that take a `layer_name` now find layers inside layer groups; before, they
+  answered `Layer '<name>' not found`. `layer_index` still counts only the image's
+  top-level layers.
+- `reorder_layer` keeps a layer inside its layer group, with `new_position` as its index
+  in that group. Before, it moved the layer out of the group to the top level.
+- `duplicate_layer` puts the copy of a layer inside a group directly above it, in the same
+  group. Before, the copy went to the top of the image. If GIMP refuses to insert the copy,
+  the tool now returns an error instead of reporting success.
+- `apply_drop_shadow` on a layer inside a group puts the shadow directly below it, in the
+  same group. Before, the shadow went to the top level, where it could cover the layer it
+  belongs to or end up hidden under other layers.
 
 ## [0.6.0] - 2026-11-21
 
