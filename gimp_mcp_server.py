@@ -703,6 +703,16 @@ def call_api(ctx: Context, api_path: str, args: list = [], kwargs: dict = {}) ->
     - A GIMP call that fails doesn't raise or show a message in GIMP: it returns False or
       None (Procedure.run() returns its status first). Check the result, and read GIMP's
       reason with Gimp.get_pdb().get_last_error()
+    - Run GIMP procedures non-interactively, or they can open a dialog in GIMP and wait
+      for someone to close it. When a procedure has a "run-mode" argument, set it to
+      Gimp.RunMode.NONINTERACTIVE: gimp-file-save, gimp-file-load, gimp-xcf-save and
+      gimp-xcf-load default to interactive. Pass it to the wrappers too, e.g.
+      Gimp.file_save(Gimp.RunMode.NONINTERACTIVE, image1, Gio.File.new_for_path(path), None)
+    - Report back with print() in pyGObject-console mode (it returns what you print), or
+      with the expression itself in pyGObject-eval mode (print() returns "None" there); not
+      with Gimp.message(), which shows a message window in GIMP unless its Error Console is open
+    - Before creating a Gimp.DrawableFilter yourself, check that the operation can be a
+      layer filter: describe_filter lists the ones that can (add_filter checks this for you)
 
     GIMP 3.2 API Changes:
     - Use Gimp.get_images() instead of deprecated Gimp.list_images()
