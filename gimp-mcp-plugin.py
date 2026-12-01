@@ -21,6 +21,7 @@ import traceback
 import threading
 import time
 import base64
+import colorsys
 import tempfile
 import os
 import math
@@ -476,15 +477,25 @@ def color_to_hex(spec):
 # tested.
 
 
+def _linear_to_srgb(value):
+    """One linear-light channel (0..1 float) -> sRGB-encoded 0..1 float."""
+    if value <= 0.0:
+        return 0.0
+    if value <= 0.0031308:
+        return value * 12.92
+    return min(1.0, 1.055 * (value ** (1.0 / 2.4)) - 0.055)
+
+
+def _srgb_to_linear(value):
+    """One sRGB-encoded channel (0..1 float) -> linear-light 0..1 float."""
+    if value <= 0.04045:
+        return value / 12.92
+    return ((value + 0.055) / 1.055) ** 2.4
+
+
 def _linear_to_srgb_u8(value):
     """One linear-light channel (0..1 float) -> 0-255 sRGB byte."""
-    if value <= 0.0:
-        return 0
-    if value <= 0.0031308:
-        encoded = value * 12.92
-    else:
-        encoded = 1.055 * (value ** (1.0 / 2.4)) - 0.055
-    return max(0, min(255, round(encoded * 255)))
+    return max(0, min(255, round(_linear_to_srgb(value) * 255)))
 
 
 def srgb_bytes_from_color(color):
@@ -1176,6 +1187,18 @@ class MCPPlugin(Gimp.PlugIn):
                 return self._apply_vignette(j.get("params", {}))
             elif "type" in j and j["type"] == "apply_noise":
                 return self._apply_noise(j.get("params", {}))
+            elif "type" in j and j["type"] == "add_filter":
+                return self._add_filter(j.get("params", {}))
+            elif "type" in j and j["type"] == "list_filters":
+                return self._list_filters(j.get("params", {}))
+            elif "type" in j and j["type"] == "edit_filter":
+                return self._edit_filter(j.get("params", {}))
+            elif "type" in j and j["type"] == "remove_filter":
+                return self._remove_filter(j.get("params", {}))
+            elif "type" in j and j["type"] == "merge_filters":
+                return self._merge_filters(j.get("params", {}))
+            elif "type" in j and j["type"] == "describe_filter":
+                return self._describe_filter(j.get("params", {}))
             # ── Category 9: Export Pipelines ──────────────────────────────────
             elif "type" in j and j["type"] == "export_icon_sizes":
                 return self._export_icon_sizes(j.get("params", {}))
@@ -2686,37 +2709,754 @@ class MCPPlugin(Gimp.PlugIn):
             raise RuntimeError(f"Could not create GEGL filter {op_name!r}")
         try:
             config = filtr.get_config()
-            for key, value in props.items():
-                pspec = config.find_property(key)
-                if pspec is None:
-                    raise ValueError(f"{op_name} has no property {key!r}")
-                lo = getattr(pspec, "minimum", None)
-                hi = getattr(pspec, "maximum", None)
-                if isinstance(value, (int, float)) and lo is not None and not lo <= value <= hi:
-                    raise ValueError(f"{op_name} {key}={value} is outside [{lo}, {hi}]")
-                # GIMP 3.2 exposes GEGL enum properties as GimpParamChoice
-                # (string nicks), and an unknown nick is ignored with only a
-                # warning, so reject it here. Older PyGObject releases may not
-                # pass this pspec to libgimp; then skip the check rather than
-                # fail the filter.
-                choice = None
-                gtype = getattr(pspec, "__gtype__", None)
-                if gtype is not None and gtype.name == "GimpParamChoice":
-                    try:
-                        choice = Gimp.param_spec_choice_get_choice(pspec)
-                    except (TypeError, AttributeError):
-                        pass
-                    if choice is not None and not choice.is_valid(value):
-                        raise ValueError(f"{op_name} {key}={value!r} is not one of: "
-                                         f"{', '.join(choice.list_nicks())}")
+            for key, value in self._filter_values(op_name, config, props):
                 config.set_property(key, value)
             filtr.update()
+            # Only ever on a filter that was never appended: merge_filter() on
+            # one in the layer's filter stack leaves GIMP 3.2.8 in a state
+            # where a later merge_filters() crashes it.
             drawable.merge_filter(filtr)
         except Exception:
             # GIMP keeps an unmerged filter alive until it is deleted.
             if filtr.is_valid():
                 filtr.delete()
             raise
+
+    # =========================================================================
+    # Live (non-destructive) layer filters — issue #109
+    # =========================================================================
+
+    # GIMP's operations that work as layer filters. Its list of available
+    # operations also has its blend modes (gimp:normal, gimp:replace, ...),
+    # which append_filter() silently ignores, and internal operations
+    # (gimp:fill-source, ...), which log CRITICAL warnings, so only these
+    # gimp: operations are offered, besides the gegl: ones.
+    LAYER_FILTER_GIMP_OPS = frozenset({
+        "gimp:brightness-contrast", "gimp:color-balance", "gimp:colorize",
+        "gimp:curves", "gimp:desaturate", "gimp:hue-saturation", "gimp:levels",
+        "gimp:offset", "gimp:posterize", "gimp:threshold",
+    })
+
+    # GEGL operations that need a second input image (an aux buffer), which
+    # these tools can't give them: append_filter() silently ignores them.
+    AUX_INPUT_OPS = frozenset({
+        "gegl:bump-map", "gegl:displace", "gegl:gaussian-blur-selective", "gegl:lens-blur",
+        "gegl:negative-darkroom", "gegl:oilify", "gegl:variable-blur",
+    })
+
+    def _filter_operations(self):
+        """Names of the operations a layer filter can use, sorted."""
+        return sorted(op for op in Gimp.DrawableFilter.operation_get_available()
+                      if (op.startswith("gegl:") and op not in self.AUX_INPUT_OPS)
+                      or op in self.LAYER_FILTER_GIMP_OPS)
+
+    def _filter_operation(self, name):
+        """Return the full operation name for name; raise unless it works as a layer filter.
+
+        "gaussian-blur" means "gegl:gaussian-blur". GIMP refuses gegl:gegl and
+        the compositors (gegl:over, ...) with only "constructor returned NULL",
+        and silently ignores its blend modes as filters (#110).
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("operation must be a GEGL operation name such as "
+                             "'gegl:gaussian-blur'")
+        op = name.strip().lower()
+        if ":" not in op:
+            op = "gegl:" + op
+        if op not in self._filter_operations():
+            raise ValueError(f"{name!r} can't be used as a layer filter; describe_filter "
+                             f"with no operation lists the operations that can")
+        return op
+
+    @staticmethod
+    def _enum_class(pspec):
+        """GIMP's Python class for an enum property (Gimp.HueRange, ...), or None.
+
+        Never pspec.enum_class: for an enum whose class isn't loaded yet,
+        PyGObject makes a class there and registers it for the enum's GType,
+        then frees it while the registry still points to it. The next use of
+        that enum (Gimp.HueRange in adjust_hue_saturation, a property value)
+        then reads freed memory: a wrong type, or a crash of the plug-in.
+        Loading GIMP's own class first registers that one, which stays alive.
+        """
+        name = pspec.value_type.name
+        if not name.startswith("Gimp"):
+            return None
+        cls = getattr(Gimp, name[len("Gimp"):], None)
+        gtype = getattr(cls, "__gtype__", None)
+        return cls if gtype is not None and gtype.name == name else None
+
+    @staticmethod
+    def _pspec_kind(pspec):
+        """What kind of value a filter property takes, or None if the tools can't set it.
+
+        "number", "integer", "boolean", "choice" (a name from a list), "color"
+        or "text". Curves, buffers, drawables and the like are left to call_api.
+        """
+        gtype = pspec.__gtype__.name
+        if gtype == "GParamEnum":
+            return "choice" if MCPPlugin._enum_class(pspec) is not None else None
+        if gtype in ("GParamDouble", "GParamFloat"):
+            return "number"
+        if gtype in ("GParamInt", "GParamUInt", "GParamInt64", "GParamUInt64",
+                     "GParamLong", "GParamULong"):
+            return "integer"
+        if gtype == "GParamBoolean":
+            return "boolean"
+        if gtype == "GimpParamChoice":
+            return "choice"
+        if gtype == "GimpParamColor" or pspec.value_type.name == "GeglColor":
+            return "color"
+        if gtype == "GParamString":
+            return "text"
+        return None
+
+    @staticmethod
+    def _pspec_choices(pspec):
+        """The names a choice property takes, or None if they can't be read.
+
+        GIMP 3.2 exposes GEGL enums as GimpParamChoice (string nicks); GIMP's
+        own operations use GObject enums. Older PyGObject releases may not pass
+        a GimpParamChoice pspec to libgimp; then there is no list to check.
+        """
+        if pspec.__gtype__.name == "GParamEnum":
+            cls = MCPPlugin._enum_class(pspec)
+            return [member.value_nick for member in cls.__enum_values__.values()] if cls else None
+        try:
+            return list(Gimp.param_spec_choice_get_choice(pspec).list_nicks())
+        except (TypeError, AttributeError):
+            return None
+
+    def _filter_value(self, op_name, key, pspec, value):
+        """Check one property value and convert it to what the config takes.
+
+        GLib only warns about a value of the wrong type or out of range, or an
+        unknown choice, and keeps the old value, which would let a filter
+        silently do the wrong thing, so all of those raise here.
+        """
+        where = f"{op_name} {key}"
+        kind = self._pspec_kind(pspec)
+        if kind == "boolean":
+            if not isinstance(value, bool):
+                raise ValueError(f"{where} must be true or false, got {value!r}")
+            return value
+        if kind in ("number", "integer"):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{where} must be a number, got {value!r}")
+            if isinstance(value, int) and abs(value) > 2 ** 64:
+                raise ValueError(f"{where}={value} is out of range")
+            if not math.isfinite(value):
+                raise ValueError(f"{where} must be a finite number, got {value!r}")
+            value = self._whole(value, where) if kind == "integer" else float(value)
+            lo, hi = pspec.minimum, pspec.maximum
+            if not lo <= value <= hi:
+                raise ValueError(f"{where}={value} is outside [{lo}, {hi}]")
+            return value
+        if kind == "choice":
+            choices = self._pspec_choices(pspec)
+            if not isinstance(value, str) or (choices is not None and value not in choices):
+                raise ValueError(f"{where}={value!r} is not one of: {', '.join(choices or [])}")
+            if pspec.__gtype__.name == "GParamEnum":
+                return next(member for member in self._enum_class(pspec).__enum_values__.values()
+                            if member.value_nick == value)
+            return value
+        if kind == "color":
+            return self._color(value)
+        if kind == "text":
+            if not isinstance(value, str):
+                raise ValueError(f"{where} must be a string, got {value!r}")
+            return value
+        raise ValueError(f"{where} is a {pspec.value_type.name} property, which the filter "
+                         f"tools can't set; use call_api")
+
+    def _filter_values(self, op_name, config, props):
+        """Check props against a filter's config; return [(name, value)] to set.
+
+        Changes nothing, so a bad property is reported before the filter is:
+        properties set on a config before the error would otherwise be sent to
+        GIMP by the filter's next update().
+        """
+        if props is None:
+            return []
+        if not isinstance(props, dict):
+            raise ValueError("properties must be an object mapping property names to values")
+        values = []
+        given = {}
+        for key, value in props.items():
+            pspec = config.find_property(key)
+            if pspec is None:
+                raise ValueError(f"{op_name} has no property {key!r}; describe_filter "
+                                 f"lists its properties")
+            # GObject also finds "std_dev_x" for "std-dev-x"; settings are read
+            # back under the property's own name.
+            if pspec.name in given:
+                raise ValueError(f"{key!r} and {given[pspec.name]!r} are the same property "
+                                 f"of {op_name}; give it once")
+            given[pspec.name] = key
+            values.append((pspec.name, self._filter_value(op_name, pspec.name, pspec, value)))
+        return values
+
+    def _linked_values(self, op_name, values, current):
+        """values plus the properties GIMP derives from them, so update() sends no stale ones.
+
+        update() sends every property, and gimp:colorize's color, which GIMP
+        derives from hue, saturation and lightness (and the other way round),
+        overrides them: setting only hue sent the old color and left the hue
+        unchanged. So a change to one side also sets the other. current maps
+        property names to the filter's current values.
+        """
+        if op_name != "gimp:colorize":
+            return values
+        given = dict(values)
+        hsl = ("hue", "saturation", "lightness")
+        if "color" in given and not any(k in given for k in hsl):
+            red, green, blue, _alpha = given["color"].get_rgba()
+            hue, light, sat = colorsys.rgb_to_hls(*(_linear_to_srgb(c) for c in (red, green, blue)))
+            derived = {"saturation": sat, "lightness": light * 2 - 1}
+            if sat > 0:
+                derived["hue"] = hue  # A gray has no hue; keep the current one.
+            return values + list(derived.items())
+        if any(k in given for k in hsl) and "color" not in given:
+            hue, sat, light = (given.get(k, current.get(k)) for k in hsl)
+            red, green, blue = colorsys.hls_to_rgb(hue, (light + 1) / 2, sat)
+            # Linear floats, exact: a hex color would round to 8 bits, and GIMP
+            # would derive slightly different hue/saturation/lightness from it.
+            from gi.repository import Gegl
+            color = Gegl.Color.new("rgb({!r}, {!r}, {!r})".format(
+                *(_srgb_to_linear(c) for c in (red, green, blue))))
+            return values + [("color", color)]
+        return values
+
+    def _not_applied(self, values, settings):
+        """["name: asked X, GIMP has Y"] for values GIMP didn't keep, from _current_settings()."""
+        problems = []
+        for key, value in values:
+            raw = settings.get(key)
+            asked, got = self._filter_json(value), self._filter_json(raw)
+            if isinstance(asked, float) and isinstance(raw, (int, float)) \
+                    and not isinstance(raw, bool):
+                # The unrounded values: GIMP can hand back float32 noise
+                # (gimp:colorize's 0.3 comes back as 0.30000001192...), and
+                # rounding first could put two such values a step apart.
+                same = math.isclose(value, raw, rel_tol=1e-6, abs_tol=1e-6)
+            else:
+                same = asked == got
+            if not same:
+                problems.append(f"{key}: asked {asked!r}, GIMP has {got!r}")
+        return problems
+
+    def _mode_opacity_not_kept(self, filtr, mode, opacity):
+        """Like _not_applied, for a filter's blend mode and opacity (0-1).
+
+        The getters ask GIMP, unlike the setters, which only change what this
+        process's next update() sends.
+        """
+        problems = []
+        got_mode, got_opacity = filtr.get_blend_mode(), filtr.get_opacity()
+        if got_mode != mode:
+            problems.append(f"blend_mode: asked {self._blend_mode_to_string(mode)}, "
+                            f"GIMP has {self._blend_mode_to_string(got_mode)}")
+        if not math.isclose(got_opacity, opacity, rel_tol=1e-6, abs_tol=1e-6):
+            problems.append(f"opacity: asked {round(opacity * 100, 4)}, "
+                            f"GIMP has {round(got_opacity * 100, 4)}")
+        return problems
+
+    @staticmethod
+    def _color_hex(color):
+        """Gegl.Color -> "#rrggbb", or "#rrggbbaa" when not fully opaque."""
+        red, green, blue, alpha = srgb_bytes_from_color(color)
+        return f"#{red:02x}{green:02x}{blue:02x}" + (f"{alpha:02x}" if alpha != 255 else "")
+
+    def _filter_json(self, value):
+        """A filter property value as JSON: enums by name, colors as sRGB hex."""
+        from gi.repository import Gegl
+        nick = getattr(value, "value_nick", None)
+        if nick is not None:
+            return nick
+        if isinstance(value, Gegl.Color):
+            return self._color_hex(value)
+        if isinstance(value, float):
+            return round(value, 6)
+        if isinstance(value, (bool, int, str)) or value is None:
+            return value
+        return None
+
+    @staticmethod
+    def _current_settings(layer):
+        """{filter id: {property: value}} for layer's filters, as GIMP has them now.
+
+        libgimp reads a filter's config from GIMP once per plug-in process and
+        then keeps it: a change made since in GIMP, or by another plug-in, is
+        missing from filter.get_config(), and update() would send the old
+        values back. A copy of the layer (never added to the image) gets new
+        filters, whose configs are read fresh.
+        """
+        filters = layer.get_filters()
+        if not filters:
+            return {}
+        copy = layer.copy()
+        try:
+            copies = copy.get_filters()
+            if len(copies) != len(filters):
+                raise RuntimeError(f"Could not read the filters of {layer.get_name()!r}")
+            # Filters and copies are paired by position: a change to the stack in
+            # GIMP between get_filters() and copy() would pair them wrongly.
+            if [f.get_id() for f in layer.get_filters()] != [f.get_id() for f in filters]:
+                raise RuntimeError(f"The filters of {layer.get_name()!r} changed while they "
+                                   f"were read; try again")
+            settings = {}
+            for filtr, fresh in zip(filters, copies):
+                config = fresh.get_config()
+                # An enum value is read only once GIMP's class for it is
+                # loaded; see _enum_class.
+                settings[filtr.get_id()] = {
+                    pspec.name: config.get_property(pspec.name)
+                    for pspec in config.list_properties()
+                    if pspec.__gtype__.name != "GParamEnum"
+                    or MCPPlugin._enum_class(pspec) is not None}
+            return settings
+        finally:
+            copy.delete()
+
+    def _filter_info(self, filtr, settings):
+        """A live filter as list_filters reports it; settings from _current_settings()."""
+        config = filtr.get_config()
+        properties = {}
+        for pspec in config.list_properties():
+            if self._pspec_kind(pspec) is not None and pspec.name in settings:
+                properties[pspec.name] = self._filter_json(settings[pspec.name])
+        return {
+            "id":         filtr.get_id(),
+            "name":       filtr.get_name(),
+            "operation":  filtr.get_operation_name(),
+            "blend_mode": self._blend_mode_to_string(filtr.get_blend_mode()),
+            "opacity":    round(filtr.get_opacity() * 100, 1),
+            "visible":    filtr.get_visible(),
+            "properties": properties,
+        }
+
+    def _filter_blend_mode(self, mode_str):
+        """A filter's blend mode: REPLACE (the default) or a layer blend mode."""
+        if isinstance(mode_str, str) and mode_str.strip().upper() == "REPLACE":
+            return Gimp.LayerMode.REPLACE
+        if not isinstance(mode_str, str):
+            raise ValueError(f"blend_mode must be a string, got {mode_str!r}")
+        try:
+            return self._blend_mode_from_string(mode_str)
+        except ValueError as e:
+            raise ValueError(f"{e}, or REPLACE") from None
+
+    @staticmethod
+    def _filter_opacity(value):
+        """Opacity 0-100 as GIMP's 0-1."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or not 0 <= value <= 100:
+            raise ValueError(f"opacity must be between 0 and 100, got {value!r}")
+        return value / 100.0
+
+    def _find_filter(self, filter_id):
+        """Return (image, layer, filter) for a filter id, searching every open image."""
+        filter_id = self._index(filter_id, "filter_id")
+        for image in Gimp.get_images():
+            for layer in self._walk_layers(image.get_layers()):
+                for filtr in layer.get_filters():
+                    if filtr.get_id() == filter_id:
+                        return image, layer, filtr
+        raise ValueError(f"No layer filter has filter_id {filter_id}; list_filters shows a "
+                         f"layer's filters and their ids")
+
+    def _check_filters_unlocked(self, layer):
+        """Raise if layer's pixels are locked; GIMP would let its filters change anyway."""
+        reason = self._pixel_lock(layer)
+        if reason:
+            raise ValueError(reason)
+
+    @staticmethod
+    def _position_lock(layer):
+        """Why layer's position and size are locked, or None: its own lock or a group's."""
+        item = layer
+        while item is not None:
+            if item.get_lock_position():
+                return (f"layer {layer.get_name()!r} has its position and size locked"
+                        if item is layer else
+                        f"layer {layer.get_name()!r} is in group {item.get_name()!r}, whose "
+                        f"position and size are locked")
+            item = item.get_parent()
+        return None
+
+    @staticmethod
+    def _grow_to_image(layer, image):
+        """Enlarge layer to cover the canvas too, so a filter isn't cut off at its edges.
+
+        Only grows: a layer reaching past the canvas keeps those parts. Not for
+        text layers: GIMP then ignores changes to their text (callers refuse).
+        """
+        _ok, off_x, off_y = layer.get_offsets()
+        width, height = layer.get_width(), layer.get_height()
+        left, top = min(0, off_x), min(0, off_y)
+        right = max(image.get_width(), off_x + width)
+        bottom = max(image.get_height(), off_y + height)
+        if (left, top, right, bottom) == (off_x, off_y, off_x + width, off_y + height):
+            return False
+        if max(right - left, bottom - top) > Gimp.MAX_IMAGE_SIZE:
+            raise ValueError(f"grow_layer can't enlarge {layer.get_name()!r} to "
+                             f"{right - left}x{bottom - top}: GIMP's limit is "
+                             f"{Gimp.MAX_IMAGE_SIZE} pixels per side")
+        # Without alpha, GIMP fills the added area with an opaque color, which
+        # would hide the layers below.
+        if not layer.has_alpha() and not layer.add_alpha():
+            raise RuntimeError(f"Could not add an alpha channel to {layer.get_name()!r}")
+        # Gimp.Layer's resize: a text layer's own resize() sets its text box.
+        if not Gimp.Layer.resize(layer, right - left, bottom - top, off_x - left, off_y - top):
+            raise RuntimeError(f"Could not enlarge layer {layer.get_name()!r}")
+        return True
+
+    def _add_filter(self, params):
+        """Add a live (non-destructive) filter on top of a layer's filters."""
+        try:
+            image_index = self._index(params.get("image_index", 0), "image_index")
+            layer_name  = params.get("layer_name", None)
+            op_name     = self._filter_operation(params.get("operation"))
+            name        = params.get("name") or op_name
+            mode        = self._filter_blend_mode(params.get("blend_mode") or "REPLACE")
+            # None (null in a request) means "not given", as for the other tools.
+            opacity     = self._filter_opacity(100 if params.get("opacity") is None
+                                               else params["opacity"])
+            visible     = True if params.get("visible") is None else params["visible"]
+            grow_layer  = False if params.get("grow_layer") is None \
+                else params["grow_layer"]
+            if not isinstance(name, str):
+                raise ValueError(f"name must be a string, got {name!r}")
+            if not isinstance(visible, bool) or not isinstance(grow_layer, bool):
+                raise ValueError("visible and grow_layer must be true or false")
+            image = self._get_image(image_index)
+            layer = self._resolve_layer(image, layer_name, None)
+            self._check_filters_unlocked(layer)
+            if grow_layer and layer.is_group():
+                raise ValueError(f"{layer.get_name()!r} is a layer group, which takes its size "
+                                 f"from its layers; grow_layer works on a layer")
+            if grow_layer and layer.is_text_layer():
+                # A resized text layer keeps its text, but GIMP then ignores
+                # changes to it (edit_text reported success and changed nothing).
+                raise ValueError(
+                    f"grow_layer can't enlarge text layer {layer.get_name()!r}: GIMP would "
+                    f"ignore later changes to its text. To keep the text editable, put it "
+                    f"in a layer group with a transparent layer the size of the canvas, "
+                    f"and add the filter to the group (see the gimp_best_practices prompt)")
+            if grow_layer and layer.get_mask() is not None and layer.get_apply_mask():
+                # GIMP grows the mask too and fills its new area with black,
+                # which would hide the effect there.
+                raise ValueError(
+                    f"grow_layer can't enlarge layer {layer.get_name()!r}: it has a layer "
+                    f"mask, and GIMP would fill the mask's new area with black, which hides "
+                    f"the effect there. Put the layer in a layer group with a transparent "
+                    f"layer the size of the canvas, and add the filter to the group (see "
+                    f"the gimp_best_practices prompt)")
+            if grow_layer:
+                reason = self._position_lock(layer)
+                if reason:
+                    raise ValueError(f"grow_layer can't enlarge it: {reason}")
+            filtr = Gimp.DrawableFilter.new(layer, op_name, name)
+            if filtr is None:
+                raise RuntimeError(f"Could not create filter {op_name!r}")
+            appended = False
+            try:
+                config = filtr.get_config()
+                values = self._filter_values(op_name, config, params.get("properties"))
+                defaults = {pspec.name: config.get_property(pspec.name)
+                            for pspec in config.list_properties()
+                            if self._pspec_kind(pspec) in ("number", "integer", "color")}
+                values = self._linked_values(op_name, values, defaults)
+                for key, value in values:
+                    config.set_property(key, value)
+                filtr.set_blend_mode(mode)
+                filtr.set_opacity(opacity)
+                filtr.update()
+                image.undo_group_start()
+                try:
+                    layer.append_filter(filtr)
+                    appended = any(f.get_id() == filtr.get_id() for f in layer.get_filters())
+                    if not appended:
+                        raise RuntimeError(f"GIMP did not add {op_name!r} as a filter on "
+                                           f"{layer.get_name()!r}")
+                    if not visible:
+                        filtr.set_visible(False)
+                    settings = self._current_settings(layer)[filtr.get_id()]
+                    problems = self._not_applied(values, settings)
+                    if problems:
+                        raise ValueError(f"GIMP didn't keep the requested settings of "
+                                         f"{op_name}, so the filter wasn't added: "
+                                         f"{'; '.join(problems)}")
+                    # Grown last, so a failed add leaves the layer as it was.
+                    grown = self._grow_to_image(layer, image) if grow_layer else False
+                except Exception:
+                    # Inside the undo group, so Undo doesn't bring it back.
+                    # Only once: GIMP's undo keeps the removed filter (is_valid()
+                    # stays True), and deleting it again crashes GIMP later.
+                    if appended:
+                        filtr.delete()
+                    raise
+                finally:
+                    image.undo_group_end()
+            except Exception:
+                # A filter that isn't in a layer's stack stays alive until deleted.
+                if not appended and filtr.is_valid():
+                    filtr.delete()
+                raise
+            Gimp.displays_flush()
+            info = self._filter_info(filtr, settings)
+            info.update({"status": "success", "layer_name": layer.get_name(),
+                         "layer_grown": grown})
+            return {"status": "success", "results": info}
+        except Exception as e:
+            return {"status": "error", "error": str(e), "traceback": traceback.format_exc()}
+
+    def _list_filters(self, params):
+        """List a layer's live filters, top (applied last) first."""
+        try:
+            image = self._get_image(self._index(params.get("image_index", 0), "image_index"))
+            layer = self._resolve_layer(image, params.get("layer_name", None), None)
+            settings = self._current_settings(layer)
+            filters = [self._filter_info(f, settings[f.get_id()]) for f in layer.get_filters()]
+            return {"status": "success", "results": {
+                "layer_name": layer.get_name(), "filters": filters, "count": len(filters)}}
+        except Exception as e:
+            return {"status": "error", "error": str(e), "traceback": traceback.format_exc()}
+
+    def _edit_filter(self, params):
+        """Change a live filter's properties, blend mode, opacity or visibility."""
+        try:
+            image, layer, filtr = self._find_filter(params.get("filter_id"))
+            op_name = filtr.get_operation_name()
+            blend_mode = params.get("blend_mode")
+            opacity = params.get("opacity")
+            visible = params.get("visible")
+            # Everything is checked before anything changes.
+            mode = self._filter_blend_mode(blend_mode) if blend_mode not in (None, "") else None
+            opacity = self._filter_opacity(opacity) if opacity is not None else None
+            if visible is not None and not isinstance(visible, bool):
+                raise ValueError(f"visible must be true or false, got {visible!r}")
+            config = filtr.get_config()
+            values = self._filter_values(op_name, config, params.get("properties"))
+            if not values and mode is None and opacity is None and visible is None:
+                current = self._current_settings(layer)[filtr.get_id()]
+                return {"status": "success", "results": dict(self._filter_info(filtr, current),
+                                                             status="success")}
+            self._check_filters_unlocked(layer)
+            # Read before the undo group, so a failure leaves the image unchanged.
+            current = self._current_settings(layer)[filtr.get_id()]
+            values = self._linked_values(op_name, values, current)
+            old_mode, old_opacity = filtr.get_blend_mode(), filtr.get_opacity()
+            # The settings to report: the check's read after a change, else these
+            # (visibility doesn't change them). No read follows the edit, so none can
+            # fail once the edit is made and checked.
+            after = current
+            image.undo_group_start()
+            try:
+                if values or mode is not None or opacity is not None:
+                    # update() sends every property this process holds, which
+                    # can be out of date (see _current_settings): bring them
+                    # all up to date, then apply the changes.
+                    for key, value in current.items():
+                        config.set_property(key, value)
+                    for key, value in values:
+                        config.set_property(key, value)
+                    # update() sends the blend mode and opacity this process
+                    # holds for the filter, and for a filter it didn't create
+                    # (loaded from a file, added in GIMP) those are Replace and
+                    # 100%, so a property change alone would reset them. Set
+                    # them to GIMP's current values unless they change.
+                    filtr.set_blend_mode(mode if mode is not None else old_mode)
+                    filtr.set_opacity(opacity if opacity is not None else old_opacity)
+                    filtr.update()
+                    try:
+                        after = self._current_settings(layer)[filtr.get_id()]
+                        problems = self._not_applied(values, after)
+                        colorize = bool(problems) and op_name == "gimp:colorize"
+                        problems += self._mode_opacity_not_kept(
+                            filtr, mode if mode is not None else old_mode,
+                            opacity if opacity is not None else old_opacity)
+                        reason = f"GIMP didn't keep the requested settings: {'; '.join(problems)}"
+                        if colorize:
+                            # GIMP 3.2.8 reports colorize's color from sRGB, but once
+                            # the filter is drawn it sets it in the image's color space.
+                            reason += (" (on an image whose color profile isn't sRGB, GIMP "
+                                       "changes a drawn colorize filter's hue, saturation "
+                                       "and lightness this way; remove the filter and add "
+                                       "it again with all its settings, blend mode, "
+                                       "opacity and visibility, which list_filters shows "
+                                       "(pass visible=false if it was hidden). The new one goes "
+                                       "on top of the layer's other filters)")
+                    except Exception as e:
+                        problems = [e]
+                        reason = f"Could not read the new settings back: {e}"
+                    if problems:
+                        # Put the settings, blend mode and opacity back, and read them
+                        # back: GIMP can change values without an error. Blending
+                        # Options can't be put back: update() has already reset them
+                        # to Auto.
+                        try:
+                            for key, value in current.items():
+                                config.set_property(key, value)
+                            filtr.set_blend_mode(old_mode)
+                            filtr.set_opacity(old_opacity)
+                            filtr.update()
+                            off = self._not_applied(
+                                current.items(), self._current_settings(layer)[filtr.get_id()])
+                            off += self._mode_opacity_not_kept(filtr, old_mode, old_opacity)
+                        except Exception as e:
+                            raise RuntimeError(f"{reason}. Restoring the previous settings "
+                                               f"failed too ({e}), so the filter may have "
+                                               f"changed") from e
+                        if off:
+                            raise RuntimeError(f"{reason}. Restoring the previous settings "
+                                               f"didn't work either ({'; '.join(off)}), so "
+                                               f"the filter may have changed")
+                        raise ValueError(
+                            f"{reason}. The filter's settings, blend mode and opacity are "
+                            f"back as they were: read back and compared as list_filters "
+                            f"reports them (numbers to within a millionth, colors as 8-bit "
+                            f"hex; properties the tools can't set, such as a curve, aren't "
+                            f"compared). Blending Options set in GIMP's filter dialog are "
+                            f"reset to Auto, as by every edit")
+                if visible is not None:
+                    filtr.set_visible(visible)
+            finally:
+                image.undo_group_end()
+            Gimp.displays_flush()
+            return {"status": "success", "results": dict(self._filter_info(filtr, after),
+                                                         status="success")}
+        except Exception as e:
+            return {"status": "error", "error": str(e), "traceback": traceback.format_exc()}
+
+    def _remove_filter(self, params):
+        """Remove a live filter from its layer."""
+        try:
+            image, layer, filtr = self._find_filter(params.get("filter_id"))
+            self._check_filters_unlocked(layer)
+            name = filtr.get_name()
+            image.undo_group_start()
+            try:
+                self._check_ok(filtr.delete(), f"Removing filter {name!r}")
+            finally:
+                image.undo_group_end()
+            Gimp.displays_flush()
+            return {"status": "success", "results": {
+                "status": "success", "layer_name": layer.get_name(),
+                "remaining": len(layer.get_filters())}}
+        except Exception as e:
+            return {"status": "error", "error": str(e), "traceback": traceback.format_exc()}
+
+    def _merge_filters(self, params):
+        """Apply all of a layer's live filters to its pixels and remove them."""
+        try:
+            image = self._get_image(self._index(params.get("image_index", 0), "image_index"))
+            layer = self._resolve_layer(image, params.get("layer_name", None), None)
+            self._check_writable(layer)
+            filters = layer.get_filters()
+            if not filters:
+                raise ValueError(f"Layer {layer.get_name()!r} has no filters to merge")
+            # GIMP merges only the visible ones and keeps the hidden ones live.
+            count = sum(1 for f in filters if f.get_visible())
+            if not count:
+                raise ValueError(f"All filters of {layer.get_name()!r} are hidden, and GIMP "
+                                 f"merges only visible ones; show them with edit_filter "
+                                 f"(visible=true) or remove them")
+            image.undo_group_start()
+            try:
+                # All of them: merge_filter() on one filter in the stack leaves
+                # GIMP 3.2.8 in a state where a later merge_filters() crashes it.
+                self._check_ok(layer.merge_filters(), f"Merging the filters of "
+                                                      f"{layer.get_name()!r}")
+            finally:
+                image.undo_group_end()
+            Gimp.displays_flush()
+            return {"status": "success", "results": {
+                "status": "success", "layer_name": layer.get_name(), "merged": count,
+                "hidden_kept": len(layer.get_filters())}}
+        except Exception as e:
+            return {"status": "error", "error": str(e), "traceback": traceback.format_exc()}
+
+    def _describe_filter(self, params):
+        """List the operations a layer filter can use, or describe one's properties."""
+        try:
+            operation = params.get("operation")
+            if operation in (None, ""):
+                operations = []
+                for op in self._filter_operations():
+                    title = self._operation_details(op).get("title")
+                    operations.append({"operation": op, "title": title})
+                return {"status": "success", "results": {
+                    "operations": operations, "count": len(operations)}}
+            op_name = self._filter_operation(operation)
+            details = self._operation_details(op_name)
+            pspecs = Gimp.DrawableFilter.operation_get_pspecs(op_name)
+            color_defaults = self._filter_color_defaults(op_name, pspecs)
+            properties = []
+            for i in range(pspecs.length()):
+                pspec = pspecs.index(i)
+                if pspec.__gtype__.name == "GParamParam":
+                    continue  # GIMP's placeholder for an argument it can't send
+                kind = self._pspec_kind(pspec)
+                if kind is None:
+                    # GIMP passes types it can't send to plug-ins as placeholders.
+                    properties.append({"name": pspec.name, "type": pspec.value_type.name,
+                                       "settable": False})
+                    continue
+                default = (color_defaults.get(pspec.name) if kind == "color"
+                           else self._filter_json(pspec.get_default_value()))
+                prop = {"name": pspec.name, "type": kind, "default": default,
+                        "description": pspec.get_blurb() or pspec.get_nick()}
+                if kind in ("number", "integer"):
+                    # Unbounded ends are G_MAXDOUBLE / G_MAXINT; leave them out.
+                    if abs(pspec.minimum) < 2 ** 31 - 1:
+                        prop["minimum"] = pspec.minimum
+                    if abs(pspec.maximum) < 2 ** 31 - 1:
+                        prop["maximum"] = pspec.maximum
+                if kind == "choice":
+                    prop["choices"] = self._pspec_choices(pspec)
+                properties.append(prop)
+            return {"status": "success", "results": {
+                "operation": op_name, "title": details.get("title"),
+                "description": details.get("description"), "properties": properties}}
+        except Exception as e:
+            return {"status": "error", "error": str(e), "traceback": traceback.format_exc()}
+
+    def _filter_color_defaults(self, op_name, pspecs):
+        """{name: hex} for op_name's color properties, read from a new filter.
+
+        GIMP doesn't pass color defaults to plug-ins: every color pspec says
+        transparent black. A new filter's config has the real ones, and a
+        filter needs a drawable, so this makes one in a hidden 1x1 image.
+        """
+        names = [pspecs.index(i).name for i in range(pspecs.length())
+                 if self._pspec_kind(pspecs.index(i)) == "color"]
+        if not names:
+            return {}
+        image = Gimp.Image.new(1, 1, Gimp.ImageBaseType.RGB)
+        try:
+            layer = Gimp.Layer.new(image, "defaults", 1, 1, Gimp.ImageType.RGBA_IMAGE,
+                                   100, Gimp.LayerMode.NORMAL)
+            image.insert_layer(layer, None, 0)
+            filtr = Gimp.DrawableFilter.new(layer, op_name, op_name)
+            try:
+                config = filtr.get_config()
+                return {name: self._color_hex(config.get_property(name)) for name in names}
+            finally:
+                filtr.delete()
+        except Exception:
+            return {}
+        finally:
+            image.delete()
+
+    @staticmethod
+    def _operation_details(op_name):
+        """GEGL's title, description, categories and license for an operation."""
+        try:
+            _ok, names, values = Gimp.DrawableFilter.operation_get_details(op_name)
+            return {name: values.index(i) for i, name in enumerate(names)}
+        except Exception:
+            return {}
 
     # =========================================================================
     # CATEGORY 1 — File Operations
