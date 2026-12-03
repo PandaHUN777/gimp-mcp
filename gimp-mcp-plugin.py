@@ -2597,6 +2597,54 @@ class MCPPlugin(Gimp.PlugIn):
         "tif":  "file-tiff-export",
         "bmp":  "file-bmp-export",
     }
+    # Formats whose flattened export copy keeps transparent pixels (issue #16).
+    # JPEG has no alpha; JPEG and BMP are flattened as before, so flatten()
+    # fills them with the background color.
+    ALPHA_EXPORT_FORMATS = ("png", "webp", "tiff", "tif")
+
+    def _merge_for_export(self, image):
+        """Merge the visible layers of image, an export copy, into one canvas-size layer.
+
+        image.flatten() drops the alpha channel and fills transparent pixels
+        with the background color, so a cutout exported as PNG came out
+        opaque. This keeps them, and only flattens a result with no
+        transparent pixels, which then exports without alpha, as before.
+        """
+        # When the bottom visible layer of an indexed image has no alpha, GIMP
+        # merges onto the background color, filling the canvas between layers.
+        for layer in image.get_layers():
+            if layer.get_visible() and not layer.has_alpha():
+                # The copy keeps "Lock pixels", which add_alpha() refuses;
+                # the image's own layer stays locked.
+                if layer.get_lock_content():
+                    self._check_ok(layer.set_lock_content(False), "Unlocking the export copy's pixels")
+                self._check_ok(layer.add_alpha(), "Adding alpha to the export copy")
+        layers_before = {layer.get_id() for layer in image.get_layers()}
+        merged = image.merge_visible_layers(Gimp.MergeType.CLIP_TO_IMAGE)
+        if merged is None or merged.get_id() in layers_before or not merged.get_visible():
+            # Merging failed. GIMP gives no reason (e.g. for an image without
+            # visible layers), and when the visible layers are all off the
+            # canvas it returns the selected layer instead, maybe a hidden one.
+            # flatten() gives a reason, or the image it always exported.
+            self._check_item(image.flatten(), "Flattening the export copy")
+            return
+        # Merging keeps hidden layers; flatten() drops them, and TIFF would
+        # write each one as a page.
+        for layer in image.get_layers():
+            if layer.get_id() != merged.get_id():
+                self._check_ok(image.remove_layer(layer), "Removing a hidden layer from the export copy")
+        # A lone visible layer or group keeps its own size and position.
+        self._check_ok(merged.resize_to_image_size(), "Resizing the export copy to the canvas")
+        # Count the pixels below full opacity. The histogram has 256 bins for
+        # 8-bit images and 1024 for higher precisions; the range ends below the
+        # top bin, so alpha above about 0.9995 counts as opaque there.
+        bins = 256 if int(image.get_precision()) // 100 == 1 else 1024
+        Gimp.Selection.none(image)  # the histogram counts only selected pixels
+        found, _mean, _std_dev, _median, _pixels, translucent, _percentile = merged.histogram(
+            Gimp.HistogramChannel.ALPHA, 0.0, (bins - 2) / (bins - 1))
+        self._check_ok(found, "Checking the export copy for transparency")
+        if not translucent:
+            self._check_item(image.flatten(), "Flattening the export copy")
 
     def _check_export_args(self, fmt, quality):
         """Validate an export format and quality; return (format, procedure name).
@@ -2631,7 +2679,10 @@ class MCPPlugin(Gimp.PlugIn):
             if flatten:
                 image = image.duplicate()
                 should_delete = True
-                self._check_item(image.flatten(), "Flattening the export copy")
+                if fmt_lower in self.ALPHA_EXPORT_FORMATS:
+                    self._merge_for_export(image)
+                else:
+                    self._check_item(image.flatten(), "Flattening the export copy")
             proc = self._lookup_pdb(proc_name)
             cfg = proc.create_config()
             cfg.set_property("run-mode", Gimp.RunMode.NONINTERACTIVE)
