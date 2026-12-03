@@ -8,8 +8,12 @@ Publishing, so the repo stores no API token.
 ## 1. Choose the version
 
 Versions follow [Semantic Versioning](https://semver.org/):
-- **Patch** (`0.3.0` → `0.3.1`): bug fixes only.
-- **Minor** (`0.3.0` → `0.4.0`): new tools, options or settings.
+- **Patch** (`0.3.0` → `0.3.1`): bug fixes only, with no change to any tool's parameters or
+  results.
+- **Minor** (`0.3.0` → `0.4.0`): new tools, options or settings, and any change to a tool's
+  parameters or results (a renamed or new field, a different format), even one made as part of
+  a bug fix. Clients and prompts may depend on the old shape. 0.9.0 is an example: its changes
+  were small, but they changed result formats.
 
 Each entry under `## [Unreleased]` in `CHANGELOG.md` is a candidate for the release.
 
@@ -17,8 +21,8 @@ Each entry under `## [Unreleased]` in `CHANGELOG.md` is a candidate for the rele
 
 On a branch off an up-to-date `main` (for example `release-X.Y.Z`):
 
-1. Bump the version in **three places**. They must match exactly: `check_server` and
-   `get_gimp_info` warn when the plugin and server versions differ, and
+1. Bump the version in **three places**. They must match exactly: on a mismatch, tool results
+   carry a `version_warning` (except after a GIMP-only restart, see "5. Verify"), and
    `tests/test_version_handshake.py` checks the three match:
    - `pyproject.toml` → `version`
    - `gimp_mcp_server.py` → `SERVER_VERSION`
@@ -95,7 +99,9 @@ uvx gimp-mcp-plugin@X.Y.Z install-plugin
 ```
 
 Restart your MCP client so it starts the new server, and restart GIMP so it loads the new
-plugin. If only one of them restarts, `check_server` reports a version mismatch.
+plugin. Restart both: if only GIMP restarts, the old server remembers that the versions
+matched and ordinary tool calls don't warn, although `check_server` and `get_gimp_info` still
+report the mismatch.
 
 ## 6. Create the GitHub Release
 
@@ -128,7 +134,8 @@ versions have tags but no Release.
 ## If something goes wrong
 
 PyPI never accepts the same version number twice, even after you delete a release. To fix a bad
-release, bump to the next patch version and release again.
+release, release again with the next version: a patch, or a minor if the fix changes a tool's
+parameters or results (see step 1).
 
 ## Reference
 
