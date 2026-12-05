@@ -133,8 +133,12 @@ The MCP server waits up to 300 seconds for GIMP to finish each command. For heav
 (large or 16-bit images, slow filters), set `GIMP_MCP_TIMEOUT` (in seconds) in your MCP
 client config, the same way as `GIMP_MCP_PORT` above, e.g. `"GIMP_MCP_TIMEOUT": "900"`.
 `check_server` reports the timeout in effect. When a command times out, GIMP may still be
-running it, so check the image before retrying. Your MCP client may have its own tool
-timeout (in Claude Code, `MCP_TOOL_TIMEOUT`, in milliseconds); raise it too if it's shorter.
+running it, so check the image before retrying. A command that was still waiting for an
+earlier one to finish is dropped instead, unless the earlier one finishes at that same
+moment. Only this timeout drops it: if your MCP client's own timeout or a cancel ends a call
+the MCP server has already sent to GIMP, the server keeps waiting, and GIMP may still run
+the command (see [Cancelling long commands](#cancelling-long-commands)). Your MCP client may have its own tool timeout
+(in Claude Code, `MCP_TOOL_TIMEOUT`, in milliseconds); raise it too if it's shorter.
 
 ### 3. Configure Your MCP Client
 
@@ -184,9 +188,11 @@ agent = Agent('openai:gpt-4o', mcp_servers=[server])
 #### Cancelling long commands
 
 GIMP runs one command at a time, in the order they're sent. While it works, the MCP server
-stays responsive, so your client can cancel a call. The cancel returns at once: a command
-that's still waiting its turn never runs, but one GIMP has already started is finished in
-the background. Check the image before retrying a cancelled edit, or it may be applied twice.
+stays responsive, so your client can cancel a call. The cancel returns at once. A command
+the MCP server hasn't started by the time it acts on the cancel (still waiting its turn
+behind your earlier calls) never runs. One it has already started may still run, even if it
+hasn't reached GIMP yet, and one GIMP has already started is finished in the background.
+Check the image before retrying a cancelled edit, or it may be applied twice.
 
 ### Updating
 
@@ -485,7 +491,7 @@ GIMP 3.x introduced breaking API changes from GIMP 2.x. Key fixes included in th
 
 ### "GIMP did not reply within 300 s"
 - The command took longer than the MCP server waits. Raise `GIMP_MCP_TIMEOUT` (seconds) in your MCP client config; see [Timeout for long commands](#timeout-for-long-commands)
-- GIMP may still be running the command: check the image before retrying
+- GIMP may still be running the command: check the image before retrying. If GIMP was still busy with an earlier command, this one was dropped (unless the earlier one finished at that same moment)
 
 ### Plugin Not Visible in GIMP
 - Look under **Tools > MCP** (the plugin adds an `MCP` submenu, not a top-level `Tools` entry)

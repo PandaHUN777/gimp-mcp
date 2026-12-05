@@ -21,7 +21,10 @@ The client handler read until the whole buffer parsed as JSON, so:
   printed by other threads ("Connected to client: ...") ended up in a
   command's results, and a command that raised left sys.stdout swapped;
 - "disable_auto_disconnect" set a flag for every client, and the handler
-  still served one request per connection.
+  still served one request per connection;
+- (#164) a request that waited for another command still ran after its
+  client had given up and closed the connection, so a retry applied the
+  change twice.
 
 Runs a real server (accept thread + client threads) on a free localhost port,
 with gi.repository stubbed so the plug-in imports without GIMP. Requests use
@@ -32,6 +35,7 @@ Run with: uv run tests/test_transport.py. Exits 0 on pass, 1 on fail.
 import io
 import json
 import os
+import selectors
 import socket
 import sys
 import threading
@@ -366,6 +370,159 @@ def test_server(mod, port):
           and after == [{"status": "success", "results": ["False\n"]}], (replies, after))
 
 
+def globals_value(port, name):
+    replies = exchange(port, cmds(f"print(globals().get({name!r}, False))"))
+    return replies[0]["results"][0].strip() if replies else replies
+
+
+class WatchedLock:
+    """command_lock for the tests: tells when a request starts waiting for it,
+    and counts releases, so a test can tell when a waiting request is done."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._done = threading.Condition()
+        self.waiting = threading.Event()
+        self.releases = 0
+
+    def acquire(self, blocking=True, timeout=-1):
+        got = self._lock.acquire(blocking, timeout)
+        if not got and not blocking:  # _run_when_free now waits for it
+            self.waiting.set()
+        return got
+
+    def release(self):
+        self._lock.release()
+        with self._done:
+            self.releases += 1
+            self._done.notify_all()
+
+    def wait_releases(self, count, timeout=5):
+        with self._done:
+            return self._done.wait_for(lambda: self.releases >= count, timeout)
+
+    def __enter__(self):
+        self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def test_waiting_requests(server, port):
+    """A request that waits for another command is dropped if its client leaves (#164)."""
+    real_lock = server.command_lock
+    server.command_lock = lock = WatchedLock()
+    try:
+        _test_waiting_requests(server, lock, port)
+    finally:
+        server.command_lock = real_lock
+
+
+def _test_waiting_requests(server, lock, port):
+    # Holding the lock stands in for a long command that is running.
+    def read_waiting_until(done, log=None):
+        """A _read_waiting for the handler that is called again, for 5 s at
+        most, until the client's close or done(bytes read): what it waits for
+        may not have reached the server when the lock is released. Appends
+        what it read to log."""
+        def read_waiting(client):
+            data = b""
+            deadline = time.monotonic() + 5
+            while True:
+                more, closed = type(server)._read_waiting(client)
+                data += more
+                left = deadline - time.monotonic()
+                if closed or done(data) or left <= 0:
+                    if log is not None:
+                        log.append(data)
+                    return data, closed
+                with selectors.DefaultSelector() as sel:
+                    sel.register(client, selectors.EVENT_READ)
+                    sel.select(left)
+        return read_waiting
+
+    def abandon(*chunks):
+        """Send a request in chunks while the lock is held, then close; wait
+        until its handler has had the lock. Returns whether it waited."""
+        lock.waiting.clear()
+        before = lock.releases
+        server._read_waiting = read_waiting_until(lambda data: False)
+        try:
+            with lock:
+                s = socket.create_connection(("127.0.0.1", port), timeout=5)
+                s.sendall(chunks[0])
+                waited = lock.waiting.wait(5)
+                for chunk in chunks[1:]:
+                    s.sendall(chunk)
+                s.close()  # the caller times out and gives up
+            # One release is ours, the other the handler's.
+            return waited and lock.wait_releases(before + 2)
+        finally:
+            del server._read_waiting
+
+    waited = abandon(cmds("ABANDONED = True") + b"\n")
+    value = globals_value(port, "ABANDONED")
+    check("a waiting request whose client closed the connection doesn't run",
+          waited and value == "False", (waited, value))
+
+    # The request's newline, sent on its own, is still unread when the client
+    # closes: a peek at the connection would see it and miss the close.
+    waited = abandon(cmds("ABANDONED_NEWLINE = True"), b"\n")
+    value = globals_value(port, "ABANDONED_NEWLINE")
+    check("... nor does one whose client sent more before closing",
+          waited and value == "False", (waited, value))
+
+    result = {}
+    lock.waiting.clear()
+    with lock:
+        waiter = threading.Thread(target=lambda: result.update(r=exchange(
+            port, cmds("print('waited')") + b"\n", timeout=5)))
+        waiter.start()
+        waited = lock.waiting.wait(5)
+    waiter.join(5)
+    check("a waiting request whose client stays runs once the lock is free",
+          waited and result.get("r") == [{"status": "success", "results": ["waited\n"]}],
+          (waited, result.get("r")))
+
+    # The second request arrives while the first waits: the handler reads it
+    # then, and must keep it for after the first. The handler waits for (the
+    # start of) it to arrive, after the first one's newline if that came
+    # late, and the check needs it among the bytes read then: read later, as
+    # an ordinary request, it would pass without testing that.
+    second = cmds("print('second')") + b"\n"
+    read = []
+    lock.waiting.clear()
+    server._read_waiting = read_waiting_until(lambda data: data.strip(), read)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            with lock:
+                s.sendall(b"disable_auto_disconnect\n" + cmds("print('first')") + b"\n")
+                waited = lock.waiting.wait(5)
+                s.sendall(second)
+            replies = read_replies(s, 3)
+    finally:
+        del server._read_waiting
+    check("a request sent while the one before it waits runs after it",
+          waited and len(read) == 1 and read[0].strip()
+          and second.startswith(read[0].lstrip())
+          and [r.get("results") for r in replies] == ["OK", ["first\n"], ["second\n"]],
+          (waited, read, replies))
+
+    # A request that doesn't wait runs even if its client closes right away.
+    # The command sets an event in this process: a second command, sent to
+    # check, could take the lock first and make this one wait.
+    ran = threading.Event()
+    sys.modules[__name__].FIRE_AND_FORGET_RAN = ran
+    before = lock.releases
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(cmds(f"import sys; sys.modules[{__name__!r}].FIRE_AND_FORGET_RAN.set()")
+                  + b"\n")
+    check("a request that doesn't wait still runs after its client closes", ran.wait(5))
+    # The event is set inside the command: wait for its handler to release
+    # the lock before the caller puts the real one back.
+    lock.wait_releases(before + 1)
+
+
 def test_stdout_none(mod):
     """Under pythonw (GIMP on Windows) sys.stdout is None: the server must keep working."""
     real = sys.stdout
@@ -403,6 +560,7 @@ def main():
     server.execute_command = execute
     try:
         test_server(mod, port)
+        test_waiting_requests(server, port)
     finally:
         stop_server(server, thread)
 

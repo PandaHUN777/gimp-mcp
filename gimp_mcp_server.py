@@ -170,8 +170,10 @@ class GimpConnection:
             logger.error(f"GIMP did not reply within {GIMP_TIMEOUT:g} s")
             raise Exception(
                 f"GIMP did not reply within {GIMP_TIMEOUT:g} s. GIMP may still be running the "
-                f"command, so check the image before retrying. For longer commands, set "
-                f"GIMP_MCP_TIMEOUT (seconds) in your MCP client config."
+                f"command, so check the image before retrying (a command that was still "
+                f"waiting for an earlier one to finish is dropped, unless that one finished "
+                f"at the same moment). For longer commands, set GIMP_MCP_TIMEOUT (seconds) in "
+                f"your MCP client config."
             )
         except Exception as e:
             logger.error(f"Communication error: {e}")

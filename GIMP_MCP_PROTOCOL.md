@@ -482,6 +482,16 @@ gimp_info = get_gimp_info()
   line, not JSON) first. The connection then stays open until the client closes it or
   sends nothing for 300 s.
   This applies only to that connection.
+- **One command at a time**: a request that arrives while another connection's command is
+  running waits for it. If the client has closed the connection by the time the request's
+  turn comes, the request is dropped and never runs: a caller that gave up waiting must be
+  able to retry without the change being applied twice. (A client that sends 1 MiB or
+  more while its request waits may have it run anyway.) Requests sent together on one
+  connection are checked only when one has to wait for another connection's command, not
+  while they wait for each other, so a client that may give up should send one request per
+  connection, as the MCP server does. Closing only the sending side (`shutdown(SHUT_WR)`)
+  looks the same to the plug-in, so a client that does it gets no reply to a request that
+  had to wait; keep the connection open until the reply arrives.
 - **Errors**: a line that isn't JSON or UTF-8, a JSON value that isn't an object, other
   text after the object on its line (if it arrives together with the object; a complete
   object is run as soon as it has arrived), or a request left unfinished for 30 s or by
