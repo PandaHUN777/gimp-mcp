@@ -15,6 +15,9 @@ and restart GIMP. If you pin the server to a version, install that version's plu
 ## [Unreleased]
 
 ### Fixed
+- Report rejected layer insertions in `add_text` and `new_canvas` instead of
+  continuing with an unattached layer. `describe_filter` skips the optional color
+  default lookup if it cannot add the temporary layer (#208).
 - `add_text` returns an error, and removes the new text layer, when GIMP refuses to move it
   to `x`, `y` (#122). It used to report success with the text at (0, 0). The extra
   `gimp-text-layer-set-color` call is gone: the text already takes the foreground color

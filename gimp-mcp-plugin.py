@@ -2318,16 +2318,11 @@ class MCPPlugin(Gimp.PlugIn):
             try:
                 self._check_ok(image.set_resolution(resolution, resolution),
                                f"Setting the resolution to {resolution}")
-            except Exception:
-                image.delete()
-                raise
+                layer = Gimp.Layer.new(image, name, width, height, layer_type, 100, Gimp.LayerMode.NORMAL)
+                self._check_ok(image.insert_layer(layer, None, 0), "Adding the new canvas layer")
 
-            layer = Gimp.Layer.new(image, name, width, height, layer_type, 100, Gimp.LayerMode.NORMAL)
-            image.insert_layer(layer, None, 0)
-
-            # Drawable.fill ignores the context's opacity and paint mode, which
-            # an earlier call may have changed; edit_fill would blend with them.
-            try:
+                # Drawable.fill ignores the context's opacity and paint mode, which
+                # an earlier call may have changed; edit_fill would blend with them.
                 if is_transparent(fill):
                     layer.add_alpha()
                     self._check_ok(layer.fill(Gimp.FillType.TRANSPARENT), "Filling the new canvas")
@@ -3633,7 +3628,7 @@ class MCPPlugin(Gimp.PlugIn):
         try:
             layer = Gimp.Layer.new(image, "defaults", 1, 1, Gimp.ImageType.RGBA_IMAGE,
                                    100, Gimp.LayerMode.NORMAL)
-            image.insert_layer(layer, None, 0)
+            self._check_ok(image.insert_layer(layer, None, 0), "Adding the filter defaults layer")
             filtr = Gimp.DrawableFilter.new(layer, op_name, op_name)
             try:
                 config = filtr.get_config()
@@ -5750,9 +5745,14 @@ class MCPPlugin(Gimp.PlugIn):
         selected = (image.get_selected_layers(), image.get_selected_channels(),
                     image.get_selected_paths())
         try:
-            image.insert_layer(tl, None, 0)
+            self._check_ok(image.insert_layer(tl, None, 0), "Adding the text layer")
         except Exception:
-            return None
+            # It was never attached. Keep the insertion error if cleanup fails.
+            try:
+                tl.delete()
+            except Exception:
+                pass
+            raise
 
         # The layer is now in the image, so a failure here must not return
         # None: the caller would fall back to gimp-text-font and insert a

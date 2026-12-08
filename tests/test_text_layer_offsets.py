@@ -67,6 +67,21 @@ class TextLayerOffsetTests(unittest.TestCase):
         self.image.set_selected_layers.assert_called_once_with([self.chosen])
         self.assertEqual(self.selected, [self.chosen])
 
+    def test_refused_insert_reports_gimp_error_and_deletes_unattached_layer(self):
+        self.image.insert_layer.side_effect = None
+        self.image.insert_layer.return_value = False
+        self.layer.set_offsets.return_value = True
+        pdb = Mock(get_last_error=Mock(return_value="GIMP refused the insert"))
+        with patch.object(self.module.Gimp, "get_pdb", return_value=pdb):
+            result = self.add()
+        self.assertEqual(result["status"], "error", result)
+        self.assertIn("GIMP refused the insert", result["error"])
+        self.layer.delete.assert_called_once_with()
+        self.layer.set_offsets.assert_not_called()
+        self.image.remove_layer.assert_not_called()
+        self.image.set_selected_layers.assert_not_called()
+        self.plugin._create_text_layer_pdb.assert_not_called()
+
     def test_successful_positioning_still_succeeds(self):
         self.layer.set_offsets.return_value = True
         result = self.add()
